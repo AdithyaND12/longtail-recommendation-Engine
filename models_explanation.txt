@@ -1,0 +1,290 @@
+MOVIELENS 32M LONG-TAIL RECOMMENDER
+Model Guide: What Is Used and Why
+=================================
+
+Purpose
+-------
+
+This project explores a common recommender-system trade-off:
+
+  * Relevance: recommend movies a user is likely to enjoy.
+  * Discovery: give less-popular movies a chance to be recommended.
+
+The MovieLens catalog is highly skewed: a small number of popular movies
+account for most training interactions, while most movies have relatively few.
+The project therefore compares a popularity baseline, collaborative filtering,
+content-based recommendation, and a hybrid that combines these signals and can
+boost long-tail movies.
+
+The models and their implementation are in src/models.py. train_eval.py fits
+the benchmark models and writes their artifacts/results. recommend.py loads
+the saved IPS-SVD and content artifacts for recommendations.
+
+
+1. Popularity Recommender
+-------------------------
+
+What it does:
+  Gives each movie a score equal to its number of positive training
+  interactions (train_pop). The same popularity scores are used for every
+  user, and movies already present in the user's positive training history
+  are masked from recommendations.
+
+Why it is used:
+  It is a simple baseline. More sophisticated models should be compared with
+  this to show whether personalization actually improves recommendation
+  quality beyond "recommend what is popular."
+
+Strengths:
+  * Very simple and fast.
+  * Does not require learning user or movie representations.
+
+Limitations:
+  * It is not personalized.
+  * It strongly favors head movies and gives little exposure to the tail.
+  * Its recommendation list is concentrated on a small number of movies.
+
+Role in this project:
+  It is an offline benchmark baseline, not the model loaded by the notebook's
+  personalized recommendation example.
+
+
+2. Standard SVD Collaborative Filtering (SVD-CF)
+------------------------------------------------
+
+What it does:
+  Learns compact latent vectors for users and movies from the sparse
+  user-movie training matrix. The matrix is row-normalized so users with many
+  ratings do not dominate the factorization. TruncatedSVD learns 64 components;
+  a user's score for a movie is the dot product of their latent vectors.
+
+The matrix uses positive-weighted ratings: ratings of at least 3.0 stars are
+included with weight rating - 2.5. Thus, for example, a 3-star rating has
+weight 0.5 and a 5-star rating has weight 2.5. Ratings below 3 stars are not
+included in this positive interaction matrix.
+
+Why it is used:
+  Collaborative filtering can discover taste patterns from behavior without
+  needing movie descriptions. For example, users who respond similarly to
+  movies can end up with similar latent representations, even if they have
+  not rated the exact same titles.
+
+Strengths:
+  * Personalized from users' interaction histories.
+  * Can capture associations that are not explicit in genres or tags.
+
+Limitations:
+  * Sparse or new movies have little behavioral evidence.
+  * Popular items can dominate the factorization and rankings.
+  * It cannot use descriptive metadata to understand a movie independently
+    of its interaction pattern.
+
+Role in this project:
+  It is the standard collaborative-filtering benchmark against which the
+  popularity-adjusted version is compared. It is not the saved CF model used
+  by the notebook's personalized examples.
+
+
+3. IPS-Debiased SVD Collaborative Filtering (IPS-SVD)
+-----------------------------------------------------
+
+What it does:
+  Uses the same general SVD approach, but reweights movie columns before
+  factorization. For a movie with training popularity p, its weight is
+
+      (p + 10) ^ (-alpha)
+
+  where alpha is 0.35 by default. The weights are scaled so the median weight
+  among movies with training interactions is about 1. The item vectors are
+  then normalized by the square root of their vector norms, which reduces
+  (but does not eliminate) the influence of large vector norms.
+
+The name "IPS" refers to inverse-propensity-style popularity correction: the
+intuition is that a popular movie has more opportunity to be observed and
+should not automatically dominate just because it has many interactions.
+This implementation uses a popularity-derived reweighting heuristic; it does
+not estimate a separate exposure probability for every user-movie pair.
+
+Why it is used:
+  It tests whether reducing the head's influence can improve both
+  personalization and discovery of less-popular movies.
+
+Strengths:
+  * Retains collaborative filtering's personalized behavioral signal.
+  * In the saved benchmark, it improves Recall@10 over standard SVD-CF and
+    gives nonzero exposure and recall to tail movies.
+
+Limitations:
+  * Popularity reweighting is not a guarantee of unbiased recommendations.
+  * Too much correction can over-promote items with little evidence.
+  * It still depends on interaction data, so truly unseen movies remain a
+    challenge.
+
+Role in this project:
+  This is the CF component used by the notebook's LongTail-Hybrid examples.
+  Its saved user and item factors are loaded from artifacts/ips_*.npy.
+
+
+4. Content-Tag TF-IDF Recommender
+---------------------------------
+
+What it does:
+  Builds a text description for each movie using its genres and user-created
+  tags. Genres are repeated in the text so they retain influence even when a
+  movie has many tags. Text is lowercased and converted to TF-IDF features
+  using unigrams and two-word phrases, with up to 40,000 features. Terms that
+  occur in fewer than two movie descriptions are ignored, and sublinear term
+  frequency is used. Each movie vector is L2-normalized.
+
+For a user, the model combines the content vectors of movies in their
+positive training history into a profile, then scores candidate movies by
+similarity to that profile. For seed-movie recommendations, it instead
+combines the seed movies' content vectors and scores other movies by
+similarity to that seed profile.
+
+Why it is used:
+  Content features provide a way to find similar movies even when there are
+  few interaction records. This is especially useful for long-tail items and
+  for recommendations that begin with movie titles rather than a user
+  history.
+
+Strengths:
+  * Can recommend based on genres and tags, not only co-rating behavior.
+  * Helps with sparse interaction histories and tail items.
+  * Supports seed-based discovery without requiring an existing user profile.
+
+Limitations:
+  * Similarity depends on the quality and coverage of genres and tags.
+  * It can over-recommend movies with similar metadata and miss less obvious
+    behavioral associations.
+  * A new movie still needs usable content metadata to be represented.
+
+Role in this project:
+  It is benchmarked on its own and is also the content component of the
+  LongTail-Hybrid. The saved TF-IDF matrix is artifacts/item_tfidf.npz.
+
+
+5. LongTail-Hybrid
+------------------
+
+What it combines:
+  * IPS-SVD collaborative-filtering scores.
+  * Content-Tag similarity scores.
+  * A movie-specific blend between those two sources.
+  * An optional popularity-based multiplier that favors less-popular movies.
+
+Adaptive CF/content blend:
+  The code estimates a popularity-confidence value from each movie's number
+  of training interactions:
+
+      confidence = clip(log(1 + popularity) / log(21), 0, 1)
+
+  The content weight decreases from 0.45 for movies with little or no
+  popularity evidence to 0.10 for movies with at least about 20
+  interactions. The CF weight is the remainder (1 - content weight).
+  Consequently, sparse items lean more on their metadata, while established
+  items lean more on collaborative filtering.
+
+  Before blending, each model's scores are standardized per user, and
+  negative standardized values are clipped to zero. This puts the two score
+  sources on more comparable scales and prevents negative relevance from
+  becoming a positive recommendation after the popularity adjustment.
+
+Long-tail multiplier:
+  The code calculates a tail-boost value that is larger for less-popular
+  movies. With tail_weight lambda and tail_boost_gamma gamma, the multiplier
+  is
+
+      (1 - lambda) + lambda * (1 + gamma * tail_boost)
+      = 1 + lambda * gamma * tail_boost
+
+  The default gamma is 2. At lambda=0 there is no extra popularity-based
+  multiplier. At lambda=0.55 the most-tailward items can receive a multiplier
+  up to about 2.1, while the most popular item remains at about 1.0.
+  This is a multiplier on relevance, not a standalone recommendation for
+  unpopular items: items with zero positive relevance remain at zero.
+
+Why it is used:
+  Neither CF nor content alone provides the desired balance. CF offers strong
+  personalized behavioral relevance, while content can help sparse movies.
+  The popularity-based multiplier makes the accuracy-versus-discovery
+  trade-off explicit and tunable.
+
+Strengths:
+  * Uses different evidence depending on how much popularity data an item has.
+  * Can increase tail recall, tail exposure, novelty, and catalog coverage.
+  * Lets the benchmark compare several tail_weight settings.
+
+Limitations:
+  * Increasing the tail boost can reduce ranking accuracy.
+  * Higher long-tail exposure does not automatically mean every surfaced
+    movie is relevant.
+  * The reported Gini values remain close to 1, so recommendations are still
+    concentrated even when the boost is increased.
+
+Role in this project:
+  It is the main model used for the notebook's user and seed examples. The
+  benchmark compares lambda values 0.00, 0.35, 0.55, and 0.75. The personalized
+  user example loads it with tail_weight=0.55.
+
+
+6. Recommendation modes and ranking controls
+---------------------------------------------
+
+These are inference strategies around the models above, not separately
+trained models.
+
+Existing-user recommendations:
+  recommend_for_user scores candidate movies with the LongTail-Hybrid and
+  removes movies present in that user's positive training matrix. It then
+  selects the top results. min_tail_frac=0.4 requires at least
+  ceil(10 * 0.4) = 4 of the ten results to be classified as long tail. This
+  is a list-level quota in addition to the hybrid's score multiplier; it is
+  not a model parameter learned during training.
+
+Seed-movie recommendations:
+  recommend_for_seeds matches each supplied title to a catalog movie, choosing
+  the most popular match if a query matches multiple titles. It combines
+  similarity from normalized IPS-SVD item vectors with content/tag similarity,
+  then applies the hybrid's adaptive blend and tail multiplier. The seed
+  movies themselves are excluded from the results.
+
+  This is a "cold-start" mode with respect to the user: it does not need a
+  user ID or that user's rating history. It is not a complete new-item
+  cold-start solution, because seed and candidate movies come from the
+  existing catalog and use the project's already-built model artifacts.
+
+
+How the benchmark should be interpreted
+----------------------------------------
+
+train_eval.py evaluates the models on up to 3,000 held-out users, with
+K=10. The notebook reads the resulting CSV and displays the saved metrics.
+Recall@10 and NDCG@10 measure held-out relevance; TailRecall@10 measures
+recovery of held-out tail movies; Tail%@10 measures tail representation in
+the recommendation lists. Catalog coverage, novelty, and Gini describe
+different aspects of discovery and concentration.
+
+These metrics measure different goals. A larger Tail%@10 or Novelty@10 is
+not by itself proof of a better recommender; it should be considered alongside
+Recall@10 and NDCG@10. Likewise, a single offline split is not a guarantee of
+real-world user satisfaction.
+
+
+Implementation notes
+--------------------
+
+* The evaluation holdout uses ratings >= 3.5 stars, as configured by
+  POS_RATING_THRESHOLD. The training interaction matrix separately includes
+  ratings >= 3.0. Therefore, 3-star ratings can influence training but are
+  not treated as held-out positive targets.
+* Seen-item filtering is based on the positive training matrix. Ratings below
+  3.0 are absent from that matrix and may not be filtered as previously rated
+  items.
+* Movie tags are aggregated from the full tags.csv file. They are not
+  restricted to the time before a user's held-out ratings, so a strictly
+  time-aware evaluation of content features would need an appropriately
+  time-filtered tag dataset.
+* The notebook's displayed benchmark table is read from
+  artifacts/benchmark_results.csv. To regenerate it, run train_eval.py; that
+  script fits or loads models, evaluates them, and rewrites the results file.
