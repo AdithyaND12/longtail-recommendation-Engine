@@ -14,7 +14,8 @@ LINKS_CSV = ROOT_DIR / "links.csv"
 # Rating threshold for positive feedback
 POS_RATING_THRESHOLD = 3.5
 
-# Holdout per user (last N positive interactions for temporal evaluation)
+# Historical snapshot and future positives per eligible user
+TRAIN_CUTOFF_UTC = "2020-01-01"
 TEST_HOLDOUT_K = 2
 MIN_USER_POS_FOR_SPLIT = 5
 

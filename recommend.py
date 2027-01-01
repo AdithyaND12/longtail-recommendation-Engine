@@ -11,10 +11,18 @@ from scipy import sparse
 
 from src.config import ARTIFACTS_DIR
 from src.data import DatasetBundle, load_dataset
+from src.ranking import select_topk
 from src.models import ContentTagRecommender, LongTailHybridRecommender, TruncatedSVDCF
 
 
+def validate_snapshot(data: DatasetBundle):
+    manifest = ARTIFACTS_DIR / "snapshot.txt"
+    if not manifest.exists() or manifest.read_text().strip() != data.snapshot_id:
+        raise ValueError("Model artifacts need rebuilding. Run python train_eval.py.")
+
+
 def load_models(data: DatasetBundle, tail_weight: float = 0.45):
+    validate_snapshot(data)
     ips_cf = TruncatedSVDCF()
     ips_cf.user_factors = np.load(ARTIFACTS_DIR / "ips_user_factors.npy")
     ips_cf.item_factors = np.load(ARTIFACTS_DIR / "ips_item_factors.npy")
@@ -31,40 +39,19 @@ def load_models(data: DatasetBundle, tail_weight: float = 0.45):
     return hybrid, content_model
 
 
-def _select_calibrated_topk(scores: np.ndarray, is_tail: np.ndarray, top_k: int, min_tail_frac: float) -> np.ndarray:
-    """Select top_k items ensuring at least ceil(top_k * min_tail_frac) come from the long tail."""
-    n_tail_min = min(top_k, int(np.ceil(top_k * np.clip(min_tail_frac, 0.0, 1.0))))
-    if n_tail_min == 0:
-        top_idx = np.argpartition(-scores, kth=top_k - 1)[:top_k]
-        return top_idx[np.argsort(-scores[top_idx])]
-
-    tail_scores = np.where(is_tail, scores, -np.inf)
-    tail_idx = np.argpartition(-tail_scores, kth=n_tail_min - 1)[:n_tail_min]
-    tail_idx = tail_idx[np.argsort(-tail_scores[tail_idx])]
-
-    rem = top_k - n_tail_min
-    if rem == 0:
-        return tail_idx
-
-    masked_scores = scores.copy()
-    masked_scores[tail_idx] = -np.inf
-    rest_idx = np.argpartition(-masked_scores, kth=rem - 1)[:rem]
-    combined = np.concatenate([tail_idx, rest_idx])
-    return combined[np.argsort(-scores[combined])]
-
-
 def recommend_for_user(
     data: DatasetBundle,
     hybrid: LongTailHybridRecommender,
     user_id: int,
     top_k: int = 10,
     min_tail_frac: float = 0.4,
+    tail_weight: float | None = None,
 ) -> pd.DataFrame:
     if user_id not in data.user_id_to_idx:
         raise ValueError(f"userId {user_id} not found in dataset.")
     u_idx = data.user_id_to_idx[user_id]
-    scores = hybrid.score_batch(np.array([u_idx], dtype=np.int32), data.train_matrix)[0]
-    top_idx = _select_calibrated_topk(scores, data.is_tail, top_k=top_k, min_tail_frac=min_tail_frac)
+    scores = hybrid.score_batch(np.array([u_idx], dtype=np.int32), data.train_matrix, tail_weight=tail_weight)[0]
+    top_idx = select_topk(scores, data.is_tail, data.seen_matrix[u_idx].indices, top_k, min_tail_frac)
 
     rows = []
     for rank, m_idx in enumerate(top_idx, start=1):
@@ -89,7 +76,10 @@ def recommend_for_seeds(
     content_model: ContentTagRecommender,
     seed_queries: List[str],
     top_k: int = 10,
+    tail_weight: float | None = None,
 ) -> tuple[pd.DataFrame, List[str]]:
+    if not seed_queries or any(not q.strip() for q in seed_queries):
+        raise ValueError("Enter at least one nonempty movie title.")
     seed_indices: List[int] = []
     matched_titles: List[str] = []
     titles_lower = data.movies["title"].str.lower()
@@ -102,6 +92,25 @@ def recommend_for_seeds(
         best_idx = matches["movie_idx"].to_numpy()[np.argmax(data.train_pop[matches["movie_idx"].to_numpy()])]
         seed_indices.append(int(best_idx))
         matched_titles.append(str(data.movies.iloc[best_idx]["title"]))
+
+    seed_ids = data.movie_ids[seed_indices].tolist()
+    return recommend_for_seed_ids(data, hybrid, content_model, seed_ids, top_k, tail_weight), matched_titles
+
+
+def recommend_for_seed_ids(
+    data: DatasetBundle,
+    hybrid: LongTailHybridRecommender,
+    content_model: ContentTagRecommender,
+    seed_ids: List[int],
+    top_k: int = 10,
+    tail_weight: float | None = None,
+) -> pd.DataFrame:
+    if not seed_ids:
+        raise ValueError("Choose at least one movie to find recommendations.")
+    try:
+        seed_indices = [data.movie_id_to_idx[movie_id] for movie_id in seed_ids]
+    except KeyError as exc:
+        raise ValueError(f"Movie ID {exc.args[0]} is outside the catalog.") from exc
 
     # Blend item-item CF (cosine in IPS factor space) + content/tag similarity
     item_f = hybrid.cf_model.item_factors
@@ -118,12 +127,11 @@ def recommend_for_seeds(
     ct_z = np.clip((content_scores - np.nanmean(np.where(np.isfinite(content_scores), content_scores, np.nan))) / (np.nanstd(np.where(np.isfinite(content_scores), content_scores, np.nan)) + 1e-6), -2.0, 6.0) + 2.0
 
     rel = np.maximum(cf_z * hybrid.item_cf_alpha + ct_z * hybrid.item_content_alpha, 0.0)
-    lam = hybrid.tail_weight
+    lam = hybrid.tail_weight if tail_weight is None else tail_weight
     scores = rel * ((1.0 - lam) + lam * (1.0 + hybrid.tail_boost_gamma * hybrid.tail_boost))
     scores[seed_indices] = -np.inf
 
-    top_idx = np.argpartition(-scores, kth=top_k - 1)[:top_k]
-    top_idx = top_idx[np.argsort(-scores[top_idx])]
+    top_idx = select_topk(scores, data.is_tail, seed_indices, top_k)
 
     rows = []
     for rank, m_idx in enumerate(top_idx, start=1):
@@ -139,7 +147,7 @@ def recommend_for_seeds(
                 "score": round(float(scores[m_idx]), 4),
             }
         )
-    return pd.DataFrame(rows), matched_titles
+    return pd.DataFrame(rows)
 
 
 def main() -> None:

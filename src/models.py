@@ -56,8 +56,8 @@ class TruncatedSVDCF:
 
         svd = TruncatedSVD(n_components=self.n_components, n_iter=5, random_state=RANDOM_SEED)
         user_factors = svd.fit_transform(mat).astype(np.float32)
-        # V^T is (k, n_items), scale item factors by singular values for dot-product reconstruction
-        item_factors = (svd.components_.T * svd.singular_values_).astype(np.float32)
+        # fit_transform already includes singular-value scaling.
+        item_factors = svd.components_.T.astype(np.float32)
 
         if self.normalize_items:
             norms = np.linalg.norm(item_factors, axis=1, keepdims=True)
@@ -154,7 +154,8 @@ class LongTailHybridRecommender:
         max_log_pop = float(np.log1p(self.train_pop.max()))
         self.tail_boost = (max_log_pop - np.log1p(self.train_pop)) / max(max_log_pop, 1e-8)
 
-    def score_batch(self, user_indices: np.ndarray, train_matrix: sparse.csr_matrix) -> np.ndarray:
+    def score_batch(self, user_indices: np.ndarray, train_matrix: sparse.csr_matrix,
+                    tail_weight: Optional[float] = None) -> np.ndarray:
         cf_scores = self.cf_model.score_batch(user_indices, train_matrix)
         content_scores = self.content_model.score_batch(user_indices, train_matrix)
 
@@ -168,8 +169,9 @@ class LongTailHybridRecommender:
         # Shift relevance to non-negative before multiplicative tail gating so irrelevant items stay low
         rel_pos = np.maximum(rel, 0.0)
 
-        if self.tail_weight > 0.0:
-            multiplier = (1.0 - self.tail_weight) + self.tail_weight * (1.0 + self.tail_boost_gamma * self.tail_boost[None, :])
+        weight = self.tail_weight if tail_weight is None else tail_weight
+        if weight > 0.0:
+            multiplier = (1.0 - weight) + weight * (1.0 + self.tail_boost_gamma * self.tail_boost[None, :])
             scores = rel_pos * multiplier
         else:
             scores = rel_pos

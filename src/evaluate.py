@@ -8,6 +8,7 @@ from typing import Dict, List
 import numpy as np
 from scipy import sparse
 
+from src.ranking import select_topk
 from src.data import DatasetBundle
 
 
@@ -29,6 +30,7 @@ def evaluate_model(
     max_eval_users: int = 3000,
     batch_size: int = 256,
     seed: int = 42,
+    min_tail_frac: float = 0.0,
 ) -> Dict[str, float]:
     rng = np.random.default_rng(seed)
     n_test = len(data.test_user_idx)
@@ -61,14 +63,9 @@ def evaluate_model(
         b_users = eval_users[start:end]
         scores = model.score_batch(b_users, data.train_matrix)
 
-        # Fast top-k using argpartition
-        top_idx = np.argpartition(-scores, kth=k - 1, axis=1)[:, :k]
-        top_scores = np.take_along_axis(scores, top_idx, axis=1)
-        order = np.argsort(-top_scores, axis=1)
-        topk = np.take_along_axis(top_idx, order, axis=1)
-
-        for row_idx in range(len(b_users)):
-            recs = topk[row_idx]
+        for row_idx, user in enumerate(b_users):
+            recs = select_topk(scores[row_idx], data.is_tail, data.seen_matrix[user].indices,
+                               k, min_tail_frac)
             gt = eval_gt[start + row_idx]
             gt_set = set(gt.tolist())
 
@@ -89,16 +86,20 @@ def evaluate_model(
                 tail_eval_users += 1
 
             # Long-tail exposure & novelty
-            tail_rec_frac_sum += float(data.is_tail[recs].mean())
-            novelty_sum += float(item_novelty[recs].mean())
+            tail_rec_frac_sum += (float(data.is_tail[recs].mean()) if recs.size else 0.0)
+            novelty_sum += (float(item_novelty[recs].mean()) if recs.size else 0.0)
             np.add.at(rec_counts, recs, 1)
 
     n_eval = len(eval_users)
+    if not n_eval:
+        raise ValueError("No eligible users with future positives for evaluation.")
     catalog_cov = float((rec_counts > 0).sum() / n_movies)
     tail_cov = float((rec_counts[data.is_tail] > 0).sum() / max(data.is_tail.sum(), 1))
 
     return {
         "model": model.name,
+        "min_tail_frac": min_tail_frac,
+        "eval_users": n_eval,
         f"Recall@{k}": total_recall / n_eval,
         f"NDCG@{k}": total_ndcg / n_eval,
         f"TailRecall@{k}": tail_recall_sum / max(tail_eval_users, 1),

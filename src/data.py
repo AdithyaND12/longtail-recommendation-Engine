@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
+from uuid import uuid4
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Tuple
 
 import numpy as np
 import pandas as pd
@@ -21,11 +20,14 @@ from src.config import (
     RATINGS_CSV,
     TAGS_CSV,
     TEST_HOLDOUT_K,
+    TRAIN_CUTOFF_UTC,
 )
 
 
 @dataclass
 class DatasetBundle:
+    snapshot_id: str
+    seen_matrix: sparse.csr_matrix
     movies: pd.DataFrame          # indexed by movie_idx (0..n_movies-1)
     tags_text: list[str]          # length n_movies, combined genres + tags per movie
     train_matrix: sparse.csr_matrix  # (n_users, n_movies) float32 positive-weighted interactions
@@ -42,58 +44,40 @@ class DatasetBundle:
 
 def _build_and_cache() -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    print("Reading CSVs with PyArrow...")
+    print("Reading MovieLens CSVs...")
     movies = pv.read_csv(MOVIES_CSV).to_pandas()
     movies["movieId"] = movies["movieId"].astype(np.int32)
+    cutoff = int(pd.Timestamp(TRAIN_CUTOFF_UTC, tz="UTC").timestamp())
+    ratings = pd.read_csv(RATINGS_CSV, dtype={"userId": "int32", "movieId": "int32",
+                                              "rating": "float32", "timestamp": "int64"})
+    history = ratings["timestamp"] < cutoff
+    tags = pv.read_csv(TAGS_CSV).to_pandas()
+    tags = tags.loc[tags["timestamp"] < cutoff].copy()
+    known = np.union1d(ratings.loc[history, "movieId"].unique(), tags["movieId"].unique())
+    movies = movies.loc[movies["movieId"].isin(known)]
     movies = movies.sort_values("movieId").reset_index(drop=True)
     movies["movie_idx"] = np.arange(len(movies), dtype=np.int32)
 
     movie_id_to_idx = dict(zip(movies["movieId"].tolist(), movies["movie_idx"].tolist()))
 
-    ratings = pv.read_csv(RATINGS_CSV).to_pandas()
-    ratings["userId"] = ratings["userId"].astype(np.int32)
-    ratings["movieId"] = ratings["movieId"].astype(np.int32)
-    ratings["rating"] = ratings["rating"].astype(np.float32)
-    ratings["timestamp"] = ratings["timestamp"].astype(np.int64)
-
-    # Map userId and movieId to contiguous indices
-    unique_users = np.sort(ratings["userId"].unique()).astype(np.int32)
-    user_idx = np.searchsorted(unique_users, ratings["userId"].to_numpy()).astype(np.int32)
-    movie_idx = ratings["movieId"].map(movie_id_to_idx).to_numpy(dtype=np.int32)
-
-    ratings["user_idx"] = user_idx
-    ratings["movie_idx"] = movie_idx
-
-    # Sort by (user_idx, timestamp) for temporal holdout
-    print("Sorting 32M ratings by (user_idx, timestamp)...")
-    ratings.sort_values(["user_idx", "timestamp"], kind="mergesort", inplace=True)
-    ratings.reset_index(drop=True, inplace=True)
-
-    # Identify positive ratings and hold out last TEST_HOLDOUT_K positive ratings
-    # for users with >= MIN_USER_POS_FOR_SPLIT positive ratings.
-    is_pos = ratings["rating"].to_numpy() >= POS_RATING_THRESHOLD
-    pos_positions = np.flatnonzero(is_pos)
-    pos_users = ratings["user_idx"].to_numpy()[pos_positions]
-
-    # Count positive ratings per user using bincount
+    unique_users = np.sort(ratings.loc[history, "userId"].unique())
+    ratings = ratings.loc[ratings["movieId"].isin(known)].copy()
+    history = ratings["timestamp"] < cutoff
+    ratings["movie_idx"] = ratings["movieId"].map(movie_id_to_idx).astype(np.int32)
+    train_df = ratings.loc[history, ["userId", "movie_idx", "rating"]].copy()
+    train_df["user_idx"] = np.searchsorted(unique_users, train_df["userId"]).astype(np.int32)
     n_users = len(unique_users)
-    pos_counts = np.bincount(pos_users, minlength=n_users)
-
-    # Compute reverse rank within each user's positive ratings
-    # Since pos_users is sorted ascending, group boundaries are easy:
-    user_pos_offsets = np.zeros(n_users + 1, dtype=np.int64)
-    np.cumsum(pos_counts, out=user_pos_offsets[1:])
-    # Position within user's positive list: idx - user_pos_offsets[u]
-    pos_rank_from_end = (user_pos_offsets[pos_users + 1] - 1) - np.arange(len(pos_positions), dtype=np.int64)
-
-    eligible_user = pos_counts[pos_users] >= MIN_USER_POS_FOR_SPLIT
-    is_test_pos = eligible_user & (pos_rank_from_end < TEST_HOLDOUT_K)
-
-    test_mask = np.zeros(len(ratings), dtype=bool)
-    test_mask[pos_positions[is_test_pos]] = True
-
-    train_df = ratings[~test_mask]
-    test_df = ratings[test_mask]
+    eligible = train_df.loc[train_df["rating"] >= POS_RATING_THRESHOLD, "userId"].value_counts()
+    future = ratings.loc[~history & (ratings["rating"] >= POS_RATING_THRESHOLD)
+                         & ratings["userId"].isin(eligible[eligible >= MIN_USER_POS_FOR_SPLIT].index)]
+    test_df = (future.sort_values(["userId", "timestamp", "movie_idx"])
+               .groupby("userId", sort=False).head(TEST_HOLDOUT_K).copy())
+    test_df["user_idx"] = np.searchsorted(unique_users, test_df["userId"]).astype(np.int32)
+    del ratings, future
+    seen_matrix = sparse.csr_matrix(
+        (np.ones(len(train_df), dtype=bool), (train_df["user_idx"], train_df["movie_idx"])),
+        shape=(n_users, len(movies)),
+    )
 
     print(f"Train interactions: {len(train_df):,} | Test interactions: {len(test_df):,}")
 
@@ -127,7 +111,6 @@ def _build_and_cache() -> None:
 
     # Aggregate tags + genres per movie
     print("Aggregating genres and tags...")
-    tags = pv.read_csv(TAGS_CSV).to_pandas()
     tags["movieId"] = tags["movieId"].astype(np.int32)
     tags["tag"] = tags["tag"].fillna("").astype(str).str.lower().str.strip()
     tags = tags[tags["tag"] != ""]
@@ -143,10 +126,12 @@ def _build_and_cache() -> None:
     test_i = test_df["movie_idx"].to_numpy(dtype=np.int32)
 
     # Save everything to cache
+    sparse.save_npz(CACHE_DIR / "seen_matrix.npz", seen_matrix)
     sparse.save_npz(CACHE_DIR / "train_matrix.npz", train_matrix)
     movies.to_parquet(CACHE_DIR / "movies.parquet", index=False)
     np.savez(
         CACHE_DIR / "arrays.npz",
+        snapshot_id=str(uuid4()),
         user_ids=unique_users,
         movie_ids=movies["movieId"].to_numpy(dtype=np.int32),
         train_pop=train_pop,
@@ -165,6 +150,7 @@ def load_dataset(force_rebuild: bool = False) -> DatasetBundle:
         CACHE_DIR / "train_matrix.npz",
         CACHE_DIR / "movies.parquet",
         CACHE_DIR / "arrays.npz",
+        CACHE_DIR / "seen_matrix.npz",
         CACHE_DIR / "tags_text.json",
     ]
     if force_rebuild or not all(p.exists() for p in required):
@@ -192,6 +178,8 @@ def load_dataset(force_rebuild: bool = False) -> DatasetBundle:
     test_pos_items = np.split(test_i, split_idx[1:])
 
     return DatasetBundle(
+        snapshot_id=str(arr["snapshot_id"]),
+        seen_matrix=sparse.load_npz(CACHE_DIR / "seen_matrix.npz"),
         movies=movies,
         tags_text=tags_text,
         train_matrix=train_matrix,

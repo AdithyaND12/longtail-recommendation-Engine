@@ -27,7 +27,7 @@ the saved IPS-SVD and content artifacts for recommendations.
 What it does:
   Gives each movie a score equal to its number of positive training
   interactions (train_pop). The same popularity scores are used for every
-  user, and movies already present in the user's positive training history
+  user, and movies already present in the user's rating history
   are masked from recommendations.
 
 Why it is used:
@@ -111,8 +111,6 @@ Why it is used:
 
 Strengths:
   * Retains collaborative filtering's personalized behavioral signal.
-  * In the saved benchmark, it improves Recall@10 over standard SVD-CF and
-    gives nonzero exposure and recall to tail movies.
 
 Limitations:
   * Popularity reweighting is not a guarantee of unbiased recommendations.
@@ -137,7 +135,7 @@ What it does:
   frequency is used. Each movie vector is L2-normalized.
 
 For a user, the model combines the content vectors of movies in their
-positive training history into a profile, then scores candidate movies by
+rating history into a profile, then scores candidate movies by
 similarity to that profile. For seed-movie recommendations, it instead
 combines the seed movies' content vectors and scores other movies by
 similarity to that seed profile.
@@ -224,7 +222,7 @@ Limitations:
 
 Role in this project:
   It is the main model used for the notebook's user and seed examples. The
-  benchmark compares lambda values 0.00, 0.35, 0.55, and 0.75. The personalized
+  benchmark compares lambda values 0.00, 0.35, 0.45, 0.55, and 0.75. The personalized
   user example loads it with tail_weight=0.55.
 
 
@@ -236,7 +234,7 @@ trained models.
 
 Existing-user recommendations:
   recommend_for_user scores candidate movies with the LongTail-Hybrid and
-  removes movies present in that user's positive training matrix. It then
+  removes movies present in that user's complete historical rating mask. It then
   selects the top results. min_tail_frac=0.4 requires at least
   ceil(10 * 0.4) = 4 of the ten results to be classified as long tail. This
   is a list-level quota in addition to the hybrid's score multiplier; it is
@@ -278,13 +276,10 @@ Implementation notes
   POS_RATING_THRESHOLD. The training interaction matrix separately includes
   ratings >= 3.0. Therefore, 3-star ratings can influence training but are
   not treated as held-out positive targets.
-* Seen-item filtering is based on the positive training matrix. Ratings below
-  3.0 are absent from that matrix and may not be filtered as previously rated
-  items.
-* Movie tags are aggregated from the full tags.csv file. They are not
-  restricted to the time before a user's held-out ratings, so a strictly
-  time-aware evaluation of content features would need an appropriately
-  time-filtered tag dataset.
+* A global cutoff of January 1, 2020 UTC bounds training ratings, catalog
+  membership and community tags. Every historical rating excludes its movie
+  from that user's candidate list.
+* The default hybrid is scored with both zero and 40% tail quota.
 * The notebook's displayed benchmark table is read from
   artifacts/benchmark_results.csv. To regenerate it, run train_eval.py; that
   script fits or loads models, evaluates them, and rewrites the results file.

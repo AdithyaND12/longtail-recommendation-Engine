@@ -37,10 +37,17 @@ GroupLens dataset documentation.
 
 ```bash
 pip install -r requirements.txt   # pandas, numpy, scipy, scikit-learn, streamlit
-python train_eval.py              # rebuild artifacts (needs the raw CSVs)
-python recommend.py --user 42     # or --titles "Toy Story"
+python train_eval.py --eval-only  # benchmark the saved models
+python recommend.py --user-id 42  # or --seeds "Toy Story"
 streamlit run app.py
 ```
 
-Precomputed artifacts are committed, so `recommend.py` and `app.py` run
-without retraining as long as the raw CSVs are present.
+The committed cache and model artifacts support inference and evaluation without the raw CSVs.
+To rebuild from MovieLens CSVs, run `python train_eval.py --rebuild-cache`.
+
+The historical snapshot uses ratings and tags strictly before January 1, 2020 UTC.
+The catalog includes movies with a rating or tag before that date. For users with
+at least five historical ratings of 3.5 stars or higher, evaluation uses up to
+their first two subsequent positives in that catalog. Every historical rating
+excludes a movie from that user's recommendations. The benchmark compares the
+default hybrid at tail quotas of 0% and 40% on the same users.
